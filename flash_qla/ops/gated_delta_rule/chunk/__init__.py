@@ -7,10 +7,18 @@ import tilelang
 from flash_qla.utils import l2norm
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+_compute_ver = tilelang.contrib.nvcc.get_target_compute_version()
+if _compute_ver == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+elif _compute_ver in ("12.1", "12.0"):
+    # Blackwell consumer-class (GB10 / sm_121a, RTX 5090 / sm_120a).
+    # Same kernels as Hopper but re-tiled to fit the smaller dynamic SMEM cap (99 KB on GB10).
+    from .blackwell import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
 else:
-    raise ValueError("FlashQLA now support sm90 only.")
+    raise ValueError(
+        f"FlashQLA: unsupported compute capability '{_compute_ver}'. "
+        "Supported: sm_90 (Hopper), sm_120a / sm_121a (Blackwell consumer)."
+    )
 from .cp_context import intra_card_cp_preprocess
 
 
@@ -45,6 +53,11 @@ def chunk_gated_delta_rule_fwd(
                 raw_cu_seqlens=cu_seqlens,
             )
         )
+    else:
+        # Blackwell path: skip intra-card CP preprocess (its `fused_gdr_h`
+        # variant requires the m/z SMEM tiles that don't fit in 99 KB).
+        cp_seq_map = None
+        raw_cu_seqlens = None
     o, h, final_state = fused_gdr_fwd(
         q=q,
         k=k,
@@ -139,6 +152,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_final_state=output_final_state,
             output_h=False,
             cu_seqlens=cu_seqlens,
+            # Disable intra-card CP on Blackwell (sm_120a/sm_121a) until the CP
+            # path's prepare_h variant is retiled to fit the 99 KB SMEM cap.
+            auto_cp=(_compute_ver == "9.0"),
         )
 
         ctx.save_for_backward(q_orig, k_orig, v, g, beta, A, initial_state, cu_seqlens)

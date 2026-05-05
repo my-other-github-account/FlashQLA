@@ -8,10 +8,16 @@ import tilelang
 
 from flash_qla.utils import tensor_cache
 
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+_compute_ver = tilelang.contrib.nvcc.get_target_compute_version()
+if _compute_ver == "9.0":
     from .hopper import get_warmup_chunks, fused_gdr_h, correct_initial_states
+elif _compute_ver in ("12.1", "12.0"):
+    from .blackwell import get_warmup_chunks, fused_gdr_h, correct_initial_states
 else:
-    raise ValueError("FlashQLA now support sm90 only.")
+    raise ValueError(
+        f"FlashQLA: unsupported compute capability '{_compute_ver}'. "
+        "Supported: sm_90 (Hopper), sm_120a / sm_121a (Blackwell consumer)."
+    )
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
