@@ -120,12 +120,12 @@ def tilelang_fused_chunk_gdr_fwd(
             num_iters = T.ceildiv(seq_end_idx - seq_start_idx, block_S)
             num_unmasked_iters = (seq_end_idx - seq_start_idx) // block_S
 
-            q_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
-            k_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
-            v_shared = T.alloc_shared((2, block_S, block_DV), dtype=qkva_dtype)
-            a_shared = T.alloc_shared((2, block_S, block_S), dtype=qkva_dtype)
-            g_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
-            b_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
+            q_shared = T.alloc_shared((block_S, DK), dtype=qkva_dtype)
+            k_shared = T.alloc_shared((block_S, DK), dtype=qkva_dtype)
+            v_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
+            a_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
+            g_shared = T.alloc_shared((block_S,), dtype=accum_dtype, scope="shared")
+            b_shared = T.alloc_shared((block_S,), dtype=accum_dtype, scope="shared")
 
             o_shared = T.alloc_shared((block_S, block_DV), dtype=o_dtype)
             h_shared = T.alloc_shared((DK, block_DV), dtype=qkva_dtype)
@@ -146,8 +146,8 @@ def tilelang_fused_chunk_gdr_fwd(
             g_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
             g_last_local = T.alloc_local((1), dtype=accum_dtype)
 
-            data_is_ready = T.alloc_barrier(arrive_count=[96] * 2)
-            data_is_free = T.alloc_barrier(arrive_count=[384] * 2)
+            data_is_ready = T.alloc_barrier(arrive_count=[96])
+            data_is_free = T.alloc_barrier(arrive_count=[384])
 
             bar_o = T.alloc_barrier(arrive_count=128)
             bar_0 = T.alloc_barrier(arrive_count=416)
@@ -181,7 +181,7 @@ def tilelang_fused_chunk_gdr_fwd(
                 # Main Loop
                 for i_s in T.serial(num_iters):
                     # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
+                    T.barrier_wait(data_is_ready[0], i_s % 2)
                     T.barrier_arrive(bar_0)
 
                     # [STAGE 0] 0
@@ -202,14 +202,14 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.barrier_wait(bar_5, i_s % 2)
                     # S += K^T @ V'
                     T.gemm_v1(
-                        k_shared[i_s % 2, :, :],
+                        k_shared[:, :],
                         vn_shared,
                         h_fragment,
                         transpose_A=True,
                         clear_accum=False,
                     )
 
-                    T.barrier_arrive(data_is_free[i_s % 2])
+                    T.barrier_arrive(data_is_free[0])
 
                 # Store final S
                 if need_store_final_state:
@@ -226,21 +226,21 @@ def tilelang_fused_chunk_gdr_fwd(
                 # Main Loop
                 for i_s in T.serial(num_iters):
                     # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
+                    T.barrier_wait(data_is_ready[0], i_s % 2)
                     T.barrier_arrive(bar_0)
 
                     # [STAGE 0] 0
                     T.barrier_wait(bar_0, i_s % 2)
                     # Precompute g, g_last/g
                     for j_s in T.Parallel(block_S):
-                        g_exp_shared[j_s] = T.exp2(g_shared[i_s % 2, j_s] * 1.442695)
+                        g_exp_shared[j_s] = T.exp2(g_shared[j_s] * 1.442695)
                     for j_s in T.Parallel(block_S):
                         g_rev_exp_shared[j_s] = T.if_then_else(
                             seq_start_idx + i_s * block_S + j_s < seq_end_idx,
                             T.exp2(
                                 (
-                                    g_shared[i_s % 2, block_S - 1]
-                                    - g_shared[i_s % 2, j_s]
+                                    g_shared[block_S - 1]
+                                    - g_shared[j_s]
                                 )
                                 * 1.442695
                             ),
@@ -252,7 +252,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.barrier_wait(bar_1, i_s % 2)
                     # U = K @ S
                     T.gemm_v1(
-                        k_shared[i_s % 2, :, :], h_shared, u_fragment, clear_accum=True
+                        k_shared[:, :], h_shared, u_fragment, clear_accum=True
                     )
 
                     # [STAGE 0] 2
@@ -260,17 +260,17 @@ def tilelang_fused_chunk_gdr_fwd(
                     for j_s, j_v in T.Parallel(block_S, block_DV):
                         u_fragment[j_s, j_v] *= -g_exp_shared[j_s]
                     for j_s, j_v in T.Parallel(block_S, block_DV):
-                        u_fragment[j_s, j_v] += v_shared[i_s % 2, j_s, j_v]
+                        u_fragment[j_s, j_v] += v_shared[j_s, j_v]
                     # S2[V] W
                     for j_s, j_v in T.Parallel(block_S, block_DV):
-                        v_shared[i_s % 2, j_s, j_v] = u_fragment[j_s, j_v]
+                        v_shared[j_s, j_v] = u_fragment[j_s, j_v]
 
                     # [STAGE 0] 3
                     T.barrier_wait(bar_3, i_s % 2)
                     # Vd = Ag @ W
                     T.gemm_v1(
-                        a_shared[i_s % 2, :, :],
-                        v_shared[i_s % 2, :, :],
+                        a_shared[:, :],
+                        v_shared[:, :],
                         v_fragment,
                         clear_accum=True,
                     )
@@ -288,7 +288,7 @@ def tilelang_fused_chunk_gdr_fwd(
 
                     T.barrier_wait(bar_5, i_s % 2)
 
-                    T.barrier_arrive(data_is_free[i_s % 2])
+                    T.barrier_arrive(data_is_free[0])
 
             elif tx < 384:
                 T.set_max_nreg(CONSUMER_O_NREG, 1)
@@ -296,15 +296,15 @@ def tilelang_fused_chunk_gdr_fwd(
                 # Main Loop
                 for i_s in T.serial(num_iters):
                     # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
+                    T.barrier_wait(data_is_ready[0], i_s % 2)
                     T.barrier_arrive(bar_0)
 
                     # [STAGE 0] 0
                     T.barrier_wait(bar_0, i_s % 2)
                     # P = Q K^T
                     T.gemm_v1(
-                        q_shared[i_s % 2, :, :],
-                        k_shared[i_s % 2, :, :],
+                        q_shared[:, :],
+                        k_shared[:, :],
                         p_fragment,
                         transpose_B=True,
                         clear_accum=True,
@@ -314,7 +314,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     # G = Lower(diag(g) @ I @ diag(1/g))
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         g_fragment[j_s, j_t] = (
-                            g_shared[i_s % 2, j_s] - g_shared[i_s % 2, j_t]
+                            g_shared[j_s] - g_shared[j_t]
                         )
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         if j_s >= j_t:
@@ -325,19 +325,19 @@ def tilelang_fused_chunk_gdr_fwd(
                             g_fragment[j_s, j_t] = 0
                     # Ag = G * Ar * b
                     for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_fragment[j_s, j_t] = a_shared[i_s % 2, j_s, j_t]
+                        a_fragment[j_s, j_t] = a_shared[j_s, j_t]
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         a_fragment[j_s, j_t] *= g_fragment[j_s, j_t]
                     for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_fragment[j_s, j_t] *= b_shared[i_s % 2, j_t]
+                        a_fragment[j_s, j_t] *= b_shared[j_t]
                     for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_shared[i_s % 2, j_s, j_t] = a_fragment[j_s, j_t]
+                        a_shared[j_s, j_t] = a_fragment[j_s, j_t]
 
                     # [STAGE 0] 2
                     T.barrier_wait(bar_1, i_s % 2)
                     # O = Q @ S
                     T.gemm_v1(
-                        q_shared[i_s % 2, :, :], h_shared, o_fragment, clear_accum=True
+                        q_shared[:, :], h_shared, o_fragment, clear_accum=True
                     )
 
                     # [STAGE 0] 3
@@ -362,7 +362,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     # S2[S] O
                     T.copy(o_fragment, o_shared)
 
-                    T.barrier_arrive(data_is_free[i_s % 2])
+                    T.barrier_arrive(data_is_free[0])
 
                 T.barrier_arrive(bar_o)
 
@@ -371,24 +371,24 @@ def tilelang_fused_chunk_gdr_fwd(
 
                 if tx < 384 + 32:
                     for i_s in T.serial(num_iters):
-                        T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
+                        T.barrier_wait(data_is_free[0], (i_s + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
                         # Load Q
                         T.copy(
-                            q[batch_idx, left:right, bhg, 0:DK], q_shared[i_s % 2, :, :]
+                            q[batch_idx, left:right, bhg, 0:DK], q_shared[:, :]
                         )
                         # Load K
                         T.copy(
-                            k[batch_idx, left:right, bhg, 0:DK], k_shared[i_s % 2, :, :]
+                            k[batch_idx, left:right, bhg, 0:DK], k_shared[:, :]
                         )
 
-                        T.barrier_arrive(data_is_ready[i_s % 2])
+                        T.barrier_arrive(data_is_ready[0])
 
                 elif tx < 384 + 64:
                     for i_s in T.serial(num_iters):
-                        T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
+                        T.barrier_wait(data_is_free[0], (i_s + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
@@ -400,50 +400,50 @@ def tilelang_fused_chunk_gdr_fwd(
                                 bh,
                                 bv * block_DV : (bv + 1) * block_DV,
                             ],
-                            v_shared[i_s % 2, :, :],
+                            v_shared[:, :],
                         )
                         # Load beta
                         if right <= seq_end_idx:
                             for j_s in T.Parallel(block_S):
-                                b_shared[i_s % 2, j_s] = b[batch_idx, left + j_s, bh]
+                                b_shared[j_s] = b[batch_idx, left + j_s, bh]
                         else:
                             for j_s in T.Parallel(block_S):
                                 if left + j_s < seq_end_idx:
-                                    b_shared[i_s % 2, j_s] = b[
+                                    b_shared[j_s] = b[
                                         batch_idx, left + j_s, bh
                                     ]
                                 else:
-                                    b_shared[i_s % 2, j_s] = 0
+                                    b_shared[j_s] = 0
 
-                        T.barrier_arrive(data_is_ready[i_s % 2])
+                        T.barrier_arrive(data_is_ready[0])
 
                 elif tx < 384 + 96:
                     for i_s in T.serial(num_iters):
-                        T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
+                        T.barrier_wait(data_is_free[0], (i_s + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
                         # Load A
                         T.copy(
                             a[batch_idx, left:right, bh, 0:block_S],
-                            a_shared[i_s % 2, :, :],
+                            a_shared[:, :],
                         )
                         # Load gamma
                         if right <= seq_end_idx:
                             for j_s in T.Parallel(block_S):
-                                g_shared[i_s % 2, j_s] = g[batch_idx, left + j_s, bh]
+                                g_shared[j_s] = g[batch_idx, left + j_s, bh]
                         else:
                             for j_s in T.Parallel(block_S):
                                 if left + j_s < seq_end_idx:
-                                    g_shared[i_s % 2, j_s] = g[
+                                    g_shared[j_s] = g[
                                         batch_idx, left + j_s, bh
                                     ]
                                 else:
-                                    g_shared[i_s % 2, j_s] = g[
+                                    g_shared[j_s] = g[
                                         batch_idx, seq_end_idx - 1, bh
                                     ]
 
-                        T.barrier_arrive(data_is_ready[i_s % 2])
+                        T.barrier_arrive(data_is_ready[0])
 
                 else:
                     for i_s in T.serial(num_unmasked_iters):
@@ -607,6 +607,12 @@ def fused_gdr_fwd(
         block_DV = 64
     else:
         block_DV = 32
+
+    # Blackwell consumer (sm_120a / sm_121a) caps dynamic SMEM at ~99 KB,
+    # so block_DV=128 doesn't fit (kernel SMEM is ~116 KB at that tile).
+    # Cap to 64 here.  This doubles the grid_size but each block fits.
+    if tilelang.contrib.nvcc.get_target_compute_version() in ("12.1", "12.0"):
+        block_DV = min(block_DV, 64)
 
     tilelang_fused_chunk_gdr_fwd_kernel = tilelang_fused_chunk_gdr_fwd(
         H,
